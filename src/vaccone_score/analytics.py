@@ -1,11 +1,28 @@
 from dataclasses import dataclass
 
 import numpy
-from sklearn.linear_model import Ridge
+from sklearn.linear_model import Ridge, RidgeCV
 
-from vaccone_score.schemas import AnalyzeResponse, Match, ParticipantRating
+from vaccone_score.schemas import (
+    AnalyzeResponse,
+    LambdaSource,
+    Match,
+    ParticipantRating,
+)
 
 FloatArray = numpy.typing.NDArray[numpy.float64]
+
+# Fallback regularization strength used when none is provided and there is too
+# little data to cross-validate.
+DEFAULT_LAMBDA = 1.0
+
+# Log-spaced grid of candidate regularization strengths for cross-validation,
+# spanning very weak (1e-3) to very strong (1e3) shrinkage. Includes 1.0.
+_CV_LAMBDA_GRID = numpy.logspace(-3, 3, 25)
+
+# Minimum number of matches required before attempting cross-validation.
+# Below this, leave-one-out CV is too unstable to be meaningful.
+_MIN_MATCHES_FOR_CV = 3
 
 
 class AnalyticsError(Exception):
@@ -109,11 +126,45 @@ def compute_match_stats(
     return stats
 
 
+def _fit_ratings(
+    X: FloatArray,
+    y: FloatArray,
+    lambda_: float | None,
+) -> tuple[FloatArray, float, LambdaSource]:
+    """Fit player ratings, resolving the regularization strength.
+
+    Returns the raw (uncentered) coefficients, the effective lambda, and where
+    that lambda came from:
+
+    - ``provided``: the caller pinned an explicit value.
+    - ``cross_validated``: chosen by leave-one-out CV over ``_CV_LAMBDA_GRID``.
+    - ``default``: fell back to ``DEFAULT_LAMBDA`` because there were too few
+      matches to cross-validate.
+    """
+    if lambda_ is not None:
+        model = Ridge(alpha=lambda_, fit_intercept=False)
+        model.fit(X, y)
+        return numpy.asarray(model.coef_, dtype=float), float(lambda_), "provided"
+
+    if X.shape[0] < _MIN_MATCHES_FOR_CV:
+        model = Ridge(alpha=DEFAULT_LAMBDA, fit_intercept=False)
+        model.fit(X, y)
+        return numpy.asarray(model.coef_, dtype=float), DEFAULT_LAMBDA, "default"
+
+    cv_model = RidgeCV(alphas=_CV_LAMBDA_GRID, fit_intercept=False)
+    cv_model.fit(X, y)
+    return (
+        numpy.asarray(cv_model.coef_, dtype=float),
+        float(cv_model.alpha_),
+        "cross_validated",
+    )
+
+
 def analyze_matches(
     matches: list[Match],
-    lambda_: float = 1.0,
+    lambda_: float | None = None,
 ) -> AnalyzeResponse:
-    if lambda_ <= 0:
+    if lambda_ is not None and lambda_ <= 0:
         raise AnalyticsError("lambda_ must be greater than 0.")
 
     if len(matches) == 0:
@@ -121,7 +172,8 @@ def analyze_matches(
             participantOrder=[],
             ratings={},
             ranking=[],
-            lambda_=lambda_,
+            lambda_=lambda_ if lambda_ is not None else DEFAULT_LAMBDA,
+            lambdaSource="provided" if lambda_ is not None else "default",
             matchCount=0,
             rmse=0.0,
             mae=0.0,
@@ -130,10 +182,9 @@ def analyze_matches(
     validate_matches(matches)
     artifacts = build_design_matrix(matches)
 
-    model = Ridge(alpha=lambda_, fit_intercept=False)
-    model.fit(artifacts.X, artifacts.y)
-
-    ratings_array = numpy.asarray(model.coef_, dtype=float)
+    ratings_array, effective_lambda, lambda_source = _fit_ratings(
+        artifacts.X, artifacts.y, lambda_
+    )
     centered_ratings = ratings_array - ratings_array.mean()
 
     predictions = artifacts.X @ centered_ratings
@@ -167,7 +218,8 @@ def analyze_matches(
         participantOrder=artifacts.participants,
         ratings=ratings,
         ranking=ranking,
-        lambda_=lambda_,
+        lambda_=effective_lambda,
+        lambdaSource=lambda_source,
         matchCount=len(matches),
         rmse=rmse,
         mae=mae,

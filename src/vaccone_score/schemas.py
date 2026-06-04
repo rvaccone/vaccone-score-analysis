@@ -1,4 +1,8 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
+
+LambdaSource = Literal["provided", "cross_validated", "default"]
 
 
 class Match(BaseModel):
@@ -12,7 +16,8 @@ class Match(BaseModel):
 
 class AnalyzeRequest(BaseModel):
     matches: list[Match]
-    lambda_: float = Field(default=1.0, gt=0)
+    # The regularization strength is always chosen automatically via
+    # cross-validation; there is no client-facing knob for it.
 
 
 class ParticipantRating(BaseModel):
@@ -29,6 +34,7 @@ class AnalyzeResponse(BaseModel):
     ratings: dict[str, float]
     ranking: list[ParticipantRating]
     lambda_: float
+    lambdaSource: LambdaSource
     matchCount: int
     rmse: float
     mae: float
